@@ -14,6 +14,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -103,6 +104,7 @@ type Config struct {
 	EnableCompression bool
 	EnableCORS        bool
 	Quiet             bool
+	LogFormat         string
 	ImmutablePrefixes []string
 	ProxyRules        []string
 	LBStrategy        string
@@ -139,6 +141,16 @@ type statusRecorder struct {
 	status int
 	bytes  int64
 	note   string
+}
+
+type accessLogEntry struct {
+	Timestamp  time.Time `json:"ts"`
+	Method     string    `json:"method"`
+	Path       string    `json:"path"`
+	Status     int       `json:"status"`
+	Bytes      int64     `json:"bytes"`
+	DurationUS int64     `json:"duration_us"`
+	Note       string    `json:"note"`
 }
 
 func (sr *statusRecorder) WriteHeader(code int) {
@@ -401,6 +413,9 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, fi
 }
 
 func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
+	if cfg.LogFormat != "" && cfg.LogFormat != "text" && cfg.LogFormat != "json" {
+		return nil, fmt.Errorf("invalid log format %q (want text or json)", cfg.LogFormat)
+	}
 	rootAbs, err := filepath.Abs(cfg.RootDir)
 	if err != nil {
 		return nil, err
@@ -602,12 +617,35 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 
 	var handler http.Handler = core
 	if !cfg.Quiet {
+		var jsonLog *log.Logger
+		if cfg.LogFormat == "json" {
+			// Serialize writes without adding the default logger's text prefix.
+			jsonLog = log.New(log.Writer(), "", 0)
+		}
 		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
+			requestPath := r.URL.Path // internal rewrites can change r.URL.Path
 			rec := &statusRecorder{ResponseWriter: w}
 			core.ServeHTTP(rec, r)
 			if rec.status == 0 {
 				rec.status = http.StatusOK
+			}
+			if jsonLog != nil {
+				line, err := json.Marshal(accessLogEntry{
+					Timestamp:  start.UTC(),
+					Method:     r.Method,
+					Path:       requestPath,
+					Status:     rec.status,
+					Bytes:      rec.bytes,
+					DurationUS: time.Since(start).Microseconds(),
+					Note:       rec.note,
+				})
+				if err != nil {
+					log.Printf("encoding access log: %v", err)
+					return
+				}
+				jsonLog.Printf("%s", line)
+				return
 			}
 			note := ""
 			if rec.note != "" {
@@ -667,6 +705,7 @@ func reorderArgsForStdlibFlag(args []string) []string {
 		"-root": true, "--root": true,
 		"-port": true, "--port": true,
 		"-addr": true, "--addr": true,
+		"-log-format": true, "--log-format": true,
 		"-immutable": true, "--immutable": true,
 		"-proxy": true, "--proxy": true,
 		"-lb-strategy": true, "--lb-strategy": true,
@@ -716,6 +755,7 @@ func main() {
 	gzipFlag := flag.Bool("gzip", true, "Serve .br/.zst/.gz sidecars + pooled stdlib live gzip")
 	corsFlag := flag.Bool("cors", false, "Add permissive CORS headers (Access-Control-Allow-Origin: *)")
 	quietFlag := flag.Bool("quiet", false, "Disable per-request access logs (recommended for benchmarks)")
+	logFormatFlag := flag.String("log-format", "text", "Access log format: text or json")
 	immutableFlag := flag.String("immutable", "/assets/", "Comma-separated URL prefixes for 1-year immutable caching")
 
 	flag.Var(&proxyFlags, "proxy", "Reverse proxy / LB pool rule (repeatable): /api/=http://host1:8001,http://host2:8002")
@@ -795,6 +835,7 @@ func main() {
 		EnableCompression: *gzipFlag,
 		EnableCORS:        *corsFlag,
 		Quiet:             *quietFlag,
+		LogFormat:         *logFormatFlag,
 		ImmutablePrefixes: immPrefixes,
 		ProxyRules:        proxyFlags,
 		LBStrategy:        *lbStrategyFlag,

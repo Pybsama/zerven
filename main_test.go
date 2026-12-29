@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -35,6 +38,90 @@ func TestZeroDependencyGoModInvariant(t *testing.T) {
 	}
 	if _, err := os.Stat("go.sum"); err == nil {
 		t.Fatal("go.sum must not exist in zero-dependency pure Go stdlib repository")
+	}
+}
+
+func TestLogFormatAfterDirectory(t *testing.T) {
+	for _, flag := range []string{"-log-format", "--log-format"} {
+		got := reorderArgsForStdlibFlag([]string{"dist", flag, "json", "-spa"})
+		want := []string{flag, "json", "-spa", "dist"}
+		if !slices.Equal(got, want) {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}
+
+func TestJSONAccessLog(t *testing.T) {
+	var out bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&out)
+	root := t.TempDir()
+	writeTestFile(t, root, "assets/app.js", "original")
+	writeTestFile(t, root, "assets/app.js.br", "sidecar")
+	rt, err := NewServerRuntime(Config{
+		RootDir:           root,
+		EnableCompression: true,
+		LogFormat:         "json",
+		RewriteSpecs:      []string{"^/ready$=/healthz"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	for _, tc := range []struct{ method, target, path, note string }{
+		{"GET", "/assets/app.js?v=2", "/assets/app.js", "br-sidecar"},
+		{"HEAD", "/ready", "/ready", "rewrite:/healthz,healthz"},
+		{"GET", "/missing", "/missing", ""},
+	} {
+		out.Reset()
+		req := httptest.NewRequest(tc.method, tc.target, nil)
+		req.Header.Set("Accept-Encoding", "br")
+		rec := httptest.NewRecorder()
+		rt.Handler.ServeHTTP(rec, req)
+		var entry struct {
+			TS                 time.Time
+			Method, Path, Note string
+			Status, Bytes      int
+			DurationUS         *int64 `json:"duration_us"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &entry); err != nil || bytes.Count(out.Bytes(), []byte("\n")) != 1 {
+			t.Fatalf("want one JSON line, got %q (%v)", out.String(), err)
+		}
+		if entry.TS.IsZero() || entry.Method != tc.method || entry.Path != tc.path || entry.Note != tc.note ||
+			entry.Status != rec.Code || entry.Bytes != rec.Body.Len() || entry.DurationUS == nil || *entry.DurationUS < 0 {
+			t.Errorf("%s %s: unexpected log %s", tc.method, tc.target, out.String())
+		}
+	}
+}
+
+func TestAccessLogFormats(t *testing.T) {
+	var out bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&out)
+	root := t.TempDir()
+	for _, tc := range []struct {
+		format string
+		quiet  bool
+	}{{"", false}, {"text", false}, {"text", true}, {"json", true}} {
+		out.Reset()
+		rt, err := NewServerRuntime(Config{RootDir: root, LogFormat: tc.format, Quiet: tc.quiet})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt.Handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/healthz", nil))
+		rt.Close()
+		if tc.quiet {
+			if out.Len() != 0 {
+				t.Errorf("quiet mode with %q logged %q", tc.format, out.String())
+			}
+		} else if !strings.Contains(out.String(), "GET 200 /healthz (3 B) [healthz]") {
+			t.Errorf("log format %q: got %q", tc.format, out.String())
+		}
+	}
+	if rt, err := NewServerRuntime(Config{RootDir: root, LogFormat: "xml"}); err == nil {
+		rt.Close()
+		t.Fatal("accepted an unknown log format")
 	}
 }
 

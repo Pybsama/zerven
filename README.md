@@ -74,6 +74,19 @@ zerven ./dist -spa -port 3000 \
 zerven -probe http://127.0.0.1:3000/healthz
 ```
 
+### Access logs
+
+`zerven ./dist -log-format json` writes one JSON object per request to stderr.
+The path is the original request path before rewrites, without the query string.
+The timestamp is the UTC request start time and the duration is in microseconds.
+
+```json
+{"ts":"2026-12-29T12:00:00Z","method":"GET","path":"/assets/app.js","status":200,"bytes":14280,"duration_us":184,"note":"br-sidecar"}
+```
+
+The default is `-log-format text`. Use `-quiet` to disable access logs in either format.
+Startup messages keep their usual text format.
+
 ---
 
 ## 3. Production `FROM scratch` Docker Template for Any SPA
